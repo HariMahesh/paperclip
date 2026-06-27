@@ -139,7 +139,7 @@ interface ActorMiddlewareOptions {
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
-  return async (req, _res, next) => {
+  return async (req, res, next) => {
     req.actor =
       opts.deploymentMode === "local_trusted"
         ? {
@@ -155,7 +155,13 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     const runIdHeader = req.header("x-paperclip-run-id");
 
     const authHeader = req.header("authorization");
-    if (!authHeader?.toLowerCase().startsWith("bearer ")) {
+    const authHeaderLower = authHeader?.toLowerCase() ?? "";
+    // "Authorization: Bearer" with no token (space stripped by HTTP parser) — reject explicitly.
+    if (authHeaderLower === "bearer") {
+      res.status(401).json({ error: "Bearer token is missing" });
+      return;
+    }
+    if (!authHeaderLower.startsWith("bearer ")) {
       if (opts.deploymentMode === "authenticated" && opts.resolveSession) {
         const cloudTenantActor = await resolveCloudTenantActor(db, req);
         if (cloudTenantActor) {
@@ -220,9 +226,11 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
       return;
     }
 
-    const token = authHeader.slice("bearer ".length).trim();
+    const token = authHeader?.slice("bearer ".length).trim();
     if (!token) {
-      next();
+      // Authorization: Bearer header present but token is empty.
+      // Reject rather than silently treating the request as the implicit board user.
+      res.status(401).json({ error: "Bearer token is empty" });
       return;
     }
 
@@ -258,7 +266,11 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
     if (!key) {
       const claims = verifyLocalAgentJwt(token);
       if (!claims) {
-        next();
+        // A Bearer token was presented but failed all auth checks (not a board key,
+        // not a valid agent JWT). Do NOT silently fall through to the implicit
+        // local-board identity in local_trusted mode — that misattributes agent
+        // actions as the board user when PAPERCLIP_AGENT_JWT_SECRET is missing.
+        res.status(401).json({ error: "Bearer token present but unrecognized or invalid" });
         return;
       }
 
