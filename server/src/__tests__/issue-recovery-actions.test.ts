@@ -206,6 +206,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     runId: string;
     issueId?: string;
     status?: string;
+    createdAt?: Date;
   }) {
     await db.insert(heartbeatRuns).values({
       id: input.runId,
@@ -214,6 +215,7 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       invocationSource: "manual",
       status: input.status ?? "running",
       startedAt: new Date("2026-05-13T18:00:00.000Z"),
+      ...(input.createdAt ? { createdAt: input.createdAt } : {}),
       contextSnapshot: input.issueId ? { issueId: input.issueId } : undefined,
     });
   }
@@ -528,6 +530,100 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(issueRow?.status).toBe("blocked");
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
     expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("getLatestIssueRun prefers a checkout-locked live run over a stale contextSnapshot match (MELA-2084)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    // A prior run for this issue finished terminally. Its contextSnapshot still references the
+    // issue, so the legacy contextSnapshot-only lookup would return it as the "latest" run — the
+    // exact stale evidence.latestRunId observed in the live incident.
+    const staleRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: staleRunId,
+      issueId: sourceIssue.id,
+      status: "failed",
+      // Newer than the live run to prove the fix prefers the lock, not mere recency.
+      createdAt: new Date("2026-05-13T19:00:00.000Z"),
+    });
+
+    // A generic sweep checked this issue out mid-run: the issue row holds checkoutRunId pointing
+    // at that live run, but the run's own contextSnapshot never got rewritten to this issue.
+    const liveRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: liveRunId,
+      status: "running",
+      createdAt: new Date("2026-05-13T18:00:00.000Z"),
+    });
+    await db.update(issues).set({ checkoutRunId: liveRunId }).where(eq(issues.id, sourceIssue.id));
+
+    const latestRun = await recovery.getLatestIssueRun(companyId, sourceIssue.id);
+    // evidence.latestRunId is derived from this run id (buildStrandedRecoveryActionEvidence), so
+    // it must reflect the live lock-holding run rather than the stale terminal contextSnapshot run.
+    expect(latestRun?.id).toBe(liveRunId);
+    expect(latestRun?.status).toBe("running");
+  });
+
+  it("getLatestIssueRun prefers the executionRunId-locked live run when both locks are set (MELA-2084)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const checkoutRunId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: coderId, runId: checkoutRunId, status: "running" });
+    const executionRunId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: coderId, runId: executionRunId, status: "running" });
+    await db
+      .update(issues)
+      .set({ checkoutRunId, executionRunId })
+      .where(eq(issues.id, sourceIssue.id));
+
+    const latestRun = await recovery.getLatestIssueRun(companyId, sourceIssue.id);
+    expect(latestRun?.id).toBe(executionRunId);
+  });
+
+  it("getLatestIssueRun falls back to the contextSnapshot match when the lock points at a terminal run (MELA-2084 no-regression)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const contextRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: contextRunId,
+      issueId: sourceIssue.id,
+      status: "failed",
+    });
+
+    // A stale lock that points at a FINISHED run is not a live path; existing contextSnapshot
+    // behavior must be preserved so a genuinely stranded issue still surfaces its real latest run.
+    const staleLockedRunId = randomUUID();
+    await seedHeartbeatRun({ companyId, agentId: coderId, runId: staleLockedRunId, status: "failed" });
+    await db.update(issues).set({ checkoutRunId: staleLockedRunId }).where(eq(issues.id, sourceIssue.id));
+
+    const latestRun = await recovery.getLatestIssueRun(companyId, sourceIssue.id);
+    expect(latestRun?.id).toBe(contextRunId);
+  });
+
+  it("getLatestIssueRun returns the contextSnapshot match when no lock is present (MELA-2084 unchanged path)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const recovery = recoveryService(db, { enqueueWakeup: vi.fn(async () => null) });
+
+    const contextRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: contextRunId,
+      issueId: sourceIssue.id,
+      status: "failed",
+    });
+
+    const latestRun = await recovery.getLatestIssueRun(companyId, sourceIssue.id);
+    expect(latestRun?.id).toBe(contextRunId);
   });
 
   it.each([

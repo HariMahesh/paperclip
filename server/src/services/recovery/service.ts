@@ -700,18 +700,62 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return (await evaluateAgentInvokabilityFromDb(db, agent)).invokable;
   }
 
+  const LATEST_ISSUE_RUN_COLUMNS = {
+    id: heartbeatRuns.id,
+    agentId: heartbeatRuns.agentId,
+    status: heartbeatRuns.status,
+    error: heartbeatRuns.error,
+    errorCode: heartbeatRuns.errorCode,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
+    livenessState: heartbeatRuns.livenessState,
+    resultJson: heartbeatRuns.resultJson,
+  } as const;
+
   async function getLatestIssueRun(companyId: string, issueId: string): Promise<LatestIssueRun> {
+    // MELA-2084: prefer the run that currently holds the issue's execution/checkout
+    // lock, even when that run's heartbeatRuns.contextSnapshot.issueId does not
+    // reference this issue. contextSnapshot.issueId is frozen at wake time from
+    // whatever triggered the run; a generic heartbeat/assignment sweep that checks
+    // out this issue mid-run sets issues.checkoutRunId (and later executionRunId) on
+    // the issue row but never rewrites the run's contextSnapshot. A pure
+    // contextSnapshot match therefore skips right past the live, lock-holding run and
+    // returns a prior, already-terminal run, which then becomes the stale
+    // evidence.latestRunId on a stranded-recovery action (MELA-2037 recurrence). This
+    // mirrors hasActiveExecutionPath()'s third probe: only a lock pointing at a
+    // non-terminal (live) run is preferred, so a stale lock referencing a finished run
+    // falls through to the contextSnapshot lookup and existing behavior is unchanged.
+    // executionRunId is preferred over checkoutRunId as the more precise "current run".
+    const lockedRun = await db
+      .select({ ...LATEST_ISSUE_RUN_COLUMNS })
+      .from(issues)
+      .innerJoin(
+        heartbeatRuns,
+        or(
+          eq(issues.executionRunId, heartbeatRuns.id),
+          eq(issues.checkoutRunId, heartbeatRuns.id),
+        ),
+      )
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.id, issueId),
+          inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+        ),
+      )
+      // If both execution and checkout locks point at distinct live runs, prefer the
+      // executionRunId match (the more precise "current run"), then the most recent.
+      .orderBy(
+        desc(sql`case when ${issues.executionRunId} = ${heartbeatRuns.id} then 1 else 0 end`),
+        desc(heartbeatRuns.createdAt),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (lockedRun) {
+      return lockedRun;
+    }
+
     return db
-      .select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        status: heartbeatRuns.status,
-        error: heartbeatRuns.error,
-        errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: heartbeatRuns.resultJson,
-      })
+      .select({ ...LATEST_ISSUE_RUN_COLUMNS })
       .from(heartbeatRuns)
       .where(
         and(
@@ -5476,6 +5520,11 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     buildRunOutputSilence,
     escalateStrandedRecoveryIssueInPlace,
     escalateStrandedAssignedIssue,
+    // Exposed for regression coverage (MELA-2084): evidence.latestRunId is derived
+    // from this helper, and the reconcile path that consumes it gates escalation on
+    // the same liveness signal the fix relies on, so the evidence-accuracy behavior
+    // can only be asserted directly against the helper.
+    getLatestIssueRun,
     recordWatchdogDecision,
     scanSilentActiveRuns,
     reconcileStrandedAssignedIssues,
