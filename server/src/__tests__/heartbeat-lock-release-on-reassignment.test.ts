@@ -434,4 +434,39 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       .then((rows) => rows[0] ?? null);
     expect(deferred).not.toBeNull();
   });
+
+  // MELA-2023 follow-up: the mirror of the live-run case. When the holder run
+  // is already TERMINAL at reassignment time, the guard added in MELA-2018 must
+  // still RELEASE the stale lock pointers (executionRunId + checkoutRunId), so
+  // a dead run can't wedge the issue's wake-dispatch dedup forever. Exercises
+  // the terminal branch of isHeartbeatRunTerminalOrMissing through the real
+  // update() reassignment path.
+  it("clears the wake-dispatch lock pointers on reassignment when the holder run is terminal", async () => {
+    const { reviewerAgentId, issueId, holderRunId } = await seedLiveRunAssignedToCoder();
+
+    // Holder run reaches a terminal state before the reassignment lands.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
+      .where(eq(heartbeatRuns.id, holderRunId));
+
+    const issues_ = issueService(db);
+    const reassigned = await issues_.update(issueId, { assigneeAgentId: reviewerAgentId });
+    expect(reassigned?.assigneeAgentId).toBe(reviewerAgentId);
+
+    // A terminal run holds no live claim: both pointers must be released so the
+    // next wake can dispatch instead of being wrongly deferred forever.
+    const issueAfterUpdate = await db
+      .select({
+        executionRunId: issues.executionRunId,
+        checkoutRunId: issues.checkoutRunId,
+        assigneeAgentId: issues.assigneeAgentId,
+      })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issueAfterUpdate?.executionRunId).toBeNull();
+    expect(issueAfterUpdate?.checkoutRunId).toBeNull();
+    expect(issueAfterUpdate?.assigneeAgentId).toBe(reviewerAgentId);
+  });
 });

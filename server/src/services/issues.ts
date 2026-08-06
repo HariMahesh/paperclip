@@ -6601,6 +6601,45 @@ export function issueService(db: Db) {
         (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId);
 
       const runUpdate = async (tx: any) => {
+        // MELA-2023: acquire the ISSUE-row lock FIRST, before any
+        // isHeartbeatRunTerminalOrMissing() call below (which locks the
+        // heartbeat-run row). clearExecutionRunIfTerminal /
+        // clearCheckoutRunIfTerminal lock issue-row -> run-row; this path used
+        // to lock run-row (via the terminal check) -> issue-row (via the UPDATE
+        // WHERE id), the reverse order. Opposite lock orders on the same two
+        // rows across concurrent transactions is a textbook AB-BA deadlock
+        // (Postgres 40P01). Unifying every path on issue-row-then-run-row
+        // removes it. Re-locking a row this transaction already holds is a
+        // no-op in Postgres, so this is safe whether runUpdate opens a fresh
+        // db.transaction or runs inside a caller-supplied tx (dbOrTx).
+        await tx.execute(
+          sql`select ${issues.id} from ${issues} where ${issues.id} = ${id} for update`,
+        );
+
+        // MELA-2023 (TOCTOU): re-read the wake-dispatch lock pointers under the
+        // row lock we just took. `existing` (read ~line 6471) was fetched on an
+        // UNLOCKED connection before this transaction, so its executionRunId /
+        // checkoutRunId can be stale -- a concurrent dispatch could have
+        // released the old run and pinned a new, still-live run in the gap.
+        // Deciding lock-release from the stale value (and then nulling the
+        // column with an unconditional UPDATE) would wipe a live pointer, the
+        // exact MELA-2018 hazard. Reading fresh under the lock, and doing the
+        // UPDATE under the same held lock, closes that window: no concurrent tx
+        // can change these columns between this read and the UPDATE below.
+        const lockedPointers = await tx
+          .select({
+            executionRunId: issues.executionRunId,
+            checkoutRunId: issues.checkoutRunId,
+          })
+          .from(issues)
+          .where(eq(issues.id, id))
+          .then(
+            (rows: Array<{ executionRunId: string | null; checkoutRunId: string | null }>) =>
+              rows[0] ?? null,
+          );
+        const lockedExecutionRunId = lockedPointers?.executionRunId ?? null;
+        const lockedCheckoutRunId = lockedPointers?.checkoutRunId ?? null;
+
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, existing.companyId);
         const [currentProjectGoalId, nextProjectGoalId] = await Promise.all([
           getProjectDefaultGoalId(tx, existing.companyId, existing.projectId),
@@ -6629,20 +6668,24 @@ export function issueService(db: Db) {
         // run is missing or terminal; leave a still-live run's pointer intact so
         // that guard keeps working. The explicit interrupt:true cancel-and-
         // replace path (routes/issues.ts) handles intentional preemption
-        // separately and is untouched. Runs inside this transaction with a FOR
-        // UPDATE lock on the run row so the terminal/live check can't race.
+        // separately and is untouched. Runs inside this transaction holding the
+        // issue-row lock (taken above) plus a FOR UPDATE lock on the run row so
+        // the terminal/live check can't race. Uses lockedExecutionRunId /
+        // lockedCheckoutRunId (re-read under the issue-row lock), not the
+        // possibly-stale `existing.*`, to avoid clobbering a pointer that was
+        // repinned to a live run after `existing` was read (MELA-2023 TOCTOU).
         if (assigneeChangedOnUpdate) {
           if (
-            existing.executionRunId &&
-            (await isHeartbeatRunTerminalOrMissing(tx, existing.executionRunId))
+            lockedExecutionRunId &&
+            (await isHeartbeatRunTerminalOrMissing(tx, lockedExecutionRunId))
           ) {
             patch.executionRunId = null;
             patch.executionAgentNameKey = null;
             patch.executionLockedAt = null;
           }
           if (
-            existing.checkoutRunId &&
-            (await isHeartbeatRunTerminalOrMissing(tx, existing.checkoutRunId))
+            lockedCheckoutRunId &&
+            (await isHeartbeatRunTerminalOrMissing(tx, lockedCheckoutRunId))
           ) {
             patch.checkoutRunId = null;
           }
