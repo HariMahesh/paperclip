@@ -4613,6 +4613,24 @@ export function issueService(db: Db) {
     });
   }
 
+  // Returns true when the heartbeat run referenced by `runId` no longer holds
+  // a real claim on an issue — either the row is gone or it reached a terminal
+  // status. Locks the run row FOR UPDATE so the terminal/live decision cannot
+  // race a concurrent status transition. Shared by the lock-release helpers
+  // below and by update()'s reassignment path (MELA-2018) so the "is this run
+  // still live?" rule lives in exactly one place.
+  async function isHeartbeatRunTerminalOrMissing(tx: any, runId: string): Promise<boolean> {
+    await tx.execute(
+      sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${runId} for update`,
+    );
+    const run = await tx
+      .select({ status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId))
+      .then((rows: Array<{ status: string }>) => rows[0] ?? null);
+    return !run || TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status);
+  }
+
   async function clearExecutionRunIfTerminal(issueId: string): Promise<boolean> {
     return db.transaction(async (tx) => {
       await tx.execute(
@@ -4625,15 +4643,7 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!issue?.executionRunId) return false;
 
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for update`,
-      );
-      const run = await tx
-        .select({ status: heartbeatRuns.status })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, issue.executionRunId))
-        .then((rows) => rows[0] ?? null);
-      if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
+      if (!(await isHeartbeatRunTerminalOrMissing(tx, issue.executionRunId))) return false;
 
       const updated = await tx
         .update(issues)
@@ -4673,26 +4683,10 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!issue?.checkoutRunId) return false;
 
-      await tx.execute(
-        sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for update`,
-      );
-      const run = await tx
-        .select({ status: heartbeatRuns.status })
-        .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, issue.checkoutRunId))
-        .then((rows) => rows[0] ?? null);
-      if (run && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return false;
+      if (!(await isHeartbeatRunTerminalOrMissing(tx, issue.checkoutRunId))) return false;
 
       if (issue.executionRunId && issue.executionRunId !== issue.checkoutRunId) {
-        await tx.execute(
-          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for update`,
-        );
-        const executionRun = await tx
-          .select({ status: heartbeatRuns.status })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, issue.executionRunId))
-          .then((rows) => rows[0] ?? null);
-        if (executionRun && !TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status)) return false;
+        if (!(await isHeartbeatRunTerminalOrMissing(tx, issue.executionRunId))) return false;
       }
 
       const updated = await tx
@@ -6602,15 +6596,9 @@ export function issueService(db: Db) {
         patch.executionAgentNameKey = null;
         patch.executionLockedAt = null;
       }
-      if (
+      const assigneeChangedOnUpdate =
         (issueData.assigneeAgentId !== undefined && issueData.assigneeAgentId !== existing.assigneeAgentId) ||
-        (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId)
-      ) {
-        patch.checkoutRunId = null;
-        patch.executionRunId = null;
-        patch.executionAgentNameKey = null;
-        patch.executionLockedAt = null;
-      }
+        (issueData.assigneeUserId !== undefined && issueData.assigneeUserId !== existing.assigneeUserId);
 
       const runUpdate = async (tx: any) => {
         const defaultCompanyGoal = await getDefaultCompanyGoal(tx, existing.companyId);
@@ -6632,6 +6620,34 @@ export function issueService(db: Db) {
           projectGoalId: nextProjectGoalId,
           defaultGoalId: defaultCompanyGoal?.id ?? null,
         });
+
+        // MELA-2018: reassigning an issue must NOT blindly release the
+        // wake-dispatch lock pointers. enqueueWakeup()'s dedup guard relies on
+        // issues.executionRunId (and checkoutRunId) to know a run is already
+        // live on this issue and defer/coalesce the new assignee's wake instead
+        // of dispatching a duplicate. Only release a pointer whose referenced
+        // run is missing or terminal; leave a still-live run's pointer intact so
+        // that guard keeps working. The explicit interrupt:true cancel-and-
+        // replace path (routes/issues.ts) handles intentional preemption
+        // separately and is untouched. Runs inside this transaction with a FOR
+        // UPDATE lock on the run row so the terminal/live check can't race.
+        if (assigneeChangedOnUpdate) {
+          if (
+            existing.executionRunId &&
+            (await isHeartbeatRunTerminalOrMissing(tx, existing.executionRunId))
+          ) {
+            patch.executionRunId = null;
+            patch.executionAgentNameKey = null;
+            patch.executionLockedAt = null;
+          }
+          if (
+            existing.checkoutRunId &&
+            (await isHeartbeatRunTerminalOrMissing(tx, existing.checkoutRunId))
+          ) {
+            patch.checkoutRunId = null;
+          }
+        }
+
         const updated = await tx
           .update(issues)
           .set(patch)

@@ -16,6 +16,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { issueService } from "../services/issues.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -269,5 +270,168 @@ describeEmbeddedPostgres("heartbeat lock release on cross-agent reassignment", (
       .then((rows) => rows[0] ?? null);
 
     expect(issue?.executionRunId).toBe(holderRunId);
+  });
+
+  // MELA-2018 root-cause regression, end-to-end through the real mutation path:
+  // reassigning an issue whose execution run is still `running` must NOT null
+  // issues.executionRunId. Before the fix, services/issues.ts update()
+  // unconditionally cleared the lock pointer on every assignee change, which
+  // silently defeated enqueueWakeup()'s dedup guard and let the new assignee's
+  // issue_assigned wake dispatch a second concurrent run on the same issue.
+  async function seedLiveRunAssignedToCoder() {
+    const companyId = randomUUID();
+    const coderAgentId = randomUUID();
+    const reviewerAgentId = randomUUID();
+    const issueId = randomUUID();
+    const holderRunId = randomUUID();
+    const wakeupRequestId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(agents).values([
+      {
+        id: coderAgentId,
+        companyId,
+        name: "Coder",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      {
+        id: reviewerAgentId,
+        companyId,
+        name: "Reviewer",
+        role: "engineer",
+        status: "idle",
+        adapterType: "process",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+    ]);
+
+    await db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId,
+      agentId: coderAgentId,
+      source: "assignment",
+      status: "queued",
+    });
+
+    await db.insert(heartbeatRuns).values({
+      id: holderRunId,
+      companyId,
+      agentId: coderAgentId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      status: "running",
+      wakeupRequestId,
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Live run reassigned to a different agent",
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: coderAgentId,
+      checkoutRunId: holderRunId,
+      executionRunId: holderRunId,
+      executionAgentNameKey: "coder",
+      executionLockedAt: new Date(),
+      issueNumber: 1,
+      identifier: `${issuePrefix}-1`,
+    });
+
+    return { companyId, coderAgentId, reviewerAgentId, issueId, holderRunId };
+  }
+
+  it("keeps the live execution lock across a real update() reassignment so the next wake defers instead of double-dispatching", async () => {
+    const { companyId, coderAgentId, reviewerAgentId, issueId, holderRunId } =
+      await seedLiveRunAssignedToCoder();
+
+    // Drive the actual mutation path — reassign to a different agent WITHOUT
+    // interrupt:true (the ordinary board reassignment, not opt-in preemption).
+    const issues_ = issueService(db);
+    const reassigned = await issues_.update(issueId, { assigneeAgentId: reviewerAgentId });
+    expect(reassigned?.assigneeAgentId).toBe(reviewerAgentId);
+
+    // The still-running holder run must be untouched by the reassignment.
+    const holderAfterUpdate = await db
+      .select({
+        status: heartbeatRuns.status,
+        errorCode: heartbeatRuns.errorCode,
+        agentId: heartbeatRuns.agentId,
+        finishedAt: heartbeatRuns.finishedAt,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, holderRunId))
+      .then((rows) => rows[0] ?? null);
+    expect(holderAfterUpdate?.status).toBe("running");
+    expect(holderAfterUpdate?.errorCode).toBeNull();
+    expect(holderAfterUpdate?.finishedAt).toBeNull();
+    expect(holderAfterUpdate?.agentId).toBe(coderAgentId);
+
+    // The reassignment itself must NOT null the wake-dispatch lock pointer.
+    const issueAfterUpdate = await db
+      .select({
+        executionRunId: issues.executionRunId,
+        checkoutRunId: issues.checkoutRunId,
+        assigneeAgentId: issues.assigneeAgentId,
+      })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issueAfterUpdate?.executionRunId).toBe(holderRunId);
+    expect(issueAfterUpdate?.checkoutRunId).toBe(holderRunId);
+    expect(issueAfterUpdate?.assigneeAgentId).toBe(reviewerAgentId);
+
+    // The new assignee's issue_assigned wake must defer/coalesce, not dispatch.
+    const heartbeat = heartbeatService(db);
+    const followupRun = await heartbeat.wakeup(reviewerAgentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_assigned",
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+      requestedByActorType: "user",
+      requestedByActorId: "local-board",
+    });
+    expect(followupRun).toBeNull();
+
+    // No second live run for this issue — the holder is still the only one.
+    const liveRuns = await db
+      .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.companyId, companyId))
+      .then((rows) =>
+        rows.filter((row) => ["queued", "running", "scheduled_retry"].includes(row.status)),
+      );
+    expect(liveRuns).toHaveLength(1);
+    expect(liveRuns[0]?.id).toBe(holderRunId);
+    expect(liveRuns[0]?.agentId).toBe(coderAgentId);
+
+    // And the deferred wake was recorded for the new assignee.
+    const deferred = await db
+      .select({ status: agentWakeupRequests.status })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.agentId, reviewerAgentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        ),
+      )
+      .then((rows) => rows[0] ?? null);
+    expect(deferred).not.toBeNull();
   });
 });
