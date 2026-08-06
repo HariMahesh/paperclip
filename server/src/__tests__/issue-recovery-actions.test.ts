@@ -328,6 +328,83 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it("skips escalation when a live execution path attaches after the stranded precheck (MELA-2038)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    // The stranded sweep already decided to escalate based on a terminal failed run it observed
+    // near the top of its per-issue loop. That verdict is captured in `latestRun` and is stale by
+    // the time the escalation write is reached.
+    const latestRun = {
+      id: randomUUID(),
+      agentId: coderId,
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      livenessState: "needs_followup",
+    } as const;
+
+    // Meanwhile a concurrent checkout/live run attaches to the same issue in the TOCTOU window
+    // between the loop's initial hasActiveExecutionPath() precheck and this escalation write.
+    // Model that fresh live path as a running heartbeat run for the issue.
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: randomUUID(),
+      issueId: sourceIssue.id,
+      status: "running",
+    });
+
+    const updated = await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun,
+      comment: "Automatic continuation recovery failed.",
+    });
+
+    // The guard must detect the fresh live path and skip the escalation entirely.
+    expect(updated).toBeNull();
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    expect(issueRow?.status).toBe("in_progress");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+    expect(
+      await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id)),
+    ).toHaveLength(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("still escalates a genuinely stranded issue with no live execution path (MELA-2038 no-regression)", async () => {
+    const { coderId, sourceIssue } = await seedCompany();
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    const latestRun = {
+      id: randomUUID(),
+      agentId: coderId,
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      livenessState: "needs_followup",
+    } as const;
+
+    // No live heartbeat run exists for the issue, so the re-check finds no live path and the
+    // escalation proceeds exactly as before.
+    const updated = await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun,
+      comment: "Automatic continuation recovery failed.",
+    });
+
+    expect(updated).not.toBeNull();
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    expect(issueRow?.status).toBe("blocked");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["process_lost", undefined, "coder"],
     ["adapter_failed", "successful_run_missing_state", "coder"],

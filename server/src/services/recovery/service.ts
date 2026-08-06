@@ -3142,6 +3142,18 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     return updated;
   }
 
+  // Resolves the in_review execution participant agent used to scope liveness checks,
+  // mirroring the derivation reconcileStrandedAssignedIssues() performs at the top of its loop.
+  function resolveStrandedInReviewParticipantAgentId(
+    issue: typeof issues.$inferSelect,
+  ): string | null {
+    if (issue.status !== "in_review") return null;
+    const executionState = parseIssueExecutionState(issue.executionState);
+    const pendingExecutionState = executionState?.status === "pending" ? executionState : null;
+    const currentParticipant = pendingExecutionState ? pendingExecutionState.currentParticipant : null;
+    return currentParticipant?.type === "agent" ? currentParticipant.agentId ?? null : null;
+  }
+
   async function escalateStrandedAssignedIssue(input: {
     issue: typeof issues.$inferSelect;
     previousStatus: StrandedPreviousStatus;
@@ -3151,6 +3163,25 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     recoveryOwnerAgentId?: string | null;
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
   }) {
+    // TOCTOU guard (MELA-2038): re-verify liveness immediately before mutating.
+    // reconcileStrandedAssignedIssues() checks hasActiveExecutionPath() once near the top of
+    // its per-issue loop, but several awaits (agent lookup, getLatestIssueRun, interaction/
+    // continuation lookups, adapter classification) run before the loop reaches this escalation
+    // call — long enough (~0.6s observed in MELA-2037) for a concurrent checkout/live run to
+    // attach to the same issue. Trusting the stale verdict clobbers a fresh, legitimate
+    // in_progress execution back to blocked. Re-reading the freshness-determining liveness path
+    // as close as possible to the write closes that window (same TOCTOU class as MELA-2023 /
+    // MELA-2018). Running this before ensureSourceScopedStrandedRecoveryAction() means a detected
+    // live path skips the escalation entirely — no recovery action, no monitor, no blocked write,
+    // no escalation comment — and the null return increments result.skipped in every caller,
+    // mirroring the top-of-loop skip. Scope by agent exactly as the top-of-loop precheck does.
+    const livePathAgentId = input.issue.status === "in_review"
+      ? resolveStrandedInReviewParticipantAgentId(input.issue) ?? input.issue.assigneeAgentId
+      : null;
+    if (await hasActiveExecutionPath(input.issue.companyId, input.issue.id, livePathAgentId)) {
+      return null;
+    }
+
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
         issue: input.issue,
