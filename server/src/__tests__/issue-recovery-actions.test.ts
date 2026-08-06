@@ -405,6 +405,131 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(enqueueWakeup).toHaveBeenCalledTimes(1);
   });
 
+  it("skips escalation for a checkout-locked live run whose contextSnapshot does not reference the issue (MELA-2068)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    // A generic heartbeat/assignment sweep (no issueId in its contextSnapshot) checked out this
+    // issue mid-run: the issue row now holds checkoutRunId pointing at that live run, but the
+    // run's own contextSnapshot.issueId never got rewritten to this issue. This is the exact
+    // MELA-2037 recurrence: contextSnapshot-only matching returns a false negative even though a
+    // live run demonstrably holds the checkout lock.
+    const liveRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: liveRunId,
+      // no issueId -> contextSnapshot has no reference to sourceIssue
+      status: "running",
+    });
+    await db.update(issues).set({ checkoutRunId: liveRunId }).where(eq(issues.id, sourceIssue.id));
+
+    const latestRun = {
+      id: randomUUID(),
+      agentId: coderId,
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      livenessState: "needs_followup",
+    } as const;
+
+    const updated = await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun,
+      comment: "Automatic continuation recovery failed.",
+    });
+
+    expect(updated).toBeNull();
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    expect(issueRow?.status).toBe("in_progress");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+    expect(
+      await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssue.id)),
+    ).toHaveLength(0);
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("skips escalation for an executionRunId-locked live run with no contextSnapshot match (MELA-2068)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const liveRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: liveRunId,
+      status: "running",
+    });
+    await db.update(issues).set({ executionRunId: liveRunId }).where(eq(issues.id, sourceIssue.id));
+
+    const latestRun = {
+      id: randomUUID(),
+      agentId: coderId,
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      livenessState: "needs_followup",
+    } as const;
+
+    const updated = await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun,
+      comment: "Automatic continuation recovery failed.",
+    });
+
+    expect(updated).toBeNull();
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    expect(issueRow?.status).toBe("in_progress");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+  });
+
+  it("still escalates when the checkout lock points at a terminal run (MELA-2068 stale-lock no-regression)", async () => {
+    const { companyId, coderId, sourceIssue } = await seedCompany();
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    // A stale checkoutRunId that points at a FINISHED run is not a live execution path. The fix
+    // gates on the run's non-terminal status, so a genuinely stranded issue whose lock column was
+    // never cleared must still escalate.
+    const staleRunId = randomUUID();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: staleRunId,
+      status: "failed",
+    });
+    await db.update(issues).set({ checkoutRunId: staleRunId }).where(eq(issues.id, sourceIssue.id));
+
+    const latestRun = {
+      id: randomUUID(),
+      agentId: coderId,
+      status: "failed",
+      error: "adapter failed",
+      errorCode: "adapter_failed",
+      contextSnapshot: { retryReason: "issue_continuation_needed" },
+      livenessState: "needs_followup",
+    } as const;
+
+    const updated = await recovery.escalateStrandedAssignedIssue({
+      issue: sourceIssue,
+      previousStatus: "in_progress",
+      latestRun,
+      comment: "Automatic continuation recovery failed.",
+    });
+
+    expect(updated).not.toBeNull();
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, sourceIssue.id));
+    expect(issueRow?.status).toBe("blocked");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(1);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["process_lost", undefined, "coder"],
     ["adapter_failed", "successful_run_missing_state", "coder"],

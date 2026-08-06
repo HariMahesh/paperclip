@@ -806,7 +806,7 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
   }
 
   async function hasActiveExecutionPath(companyId: string, issueId: string, agentId?: string | null) {
-    const [run, deferredWake] = await Promise.all([
+    const [run, deferredWake, lockedRun] = await Promise.all([
       db
         .select({ id: heartbeatRuns.id })
         .from(heartbeatRuns)
@@ -833,9 +833,40 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
         )
         .limit(1)
         .then((rows) => rows[0] ?? null),
+      // MELA-2068: a run that holds the issue's checkout/execution lock is a live
+      // execution path even when its heartbeatRuns.contextSnapshot.issueId does not
+      // reference this issue. contextSnapshot.issueId is frozen at wake time from
+      // whatever triggered the run (see deriveTaskKey / heartbeat.ts); a generic
+      // heartbeat/assignment sweep that checks out this issue mid-run sets
+      // issues.checkoutRunId (and later executionRunId) on the issue row, but never
+      // rewrites the run's contextSnapshot. Matching only on contextSnapshot.issueId
+      // therefore produces a false negative and lets the liveness checker clobber a
+      // legitimately live, lock-holding run to blocked (MELA-2037 recurrence). Gate on
+      // the run's own non-terminal status so a stale lock pointing at a finished run is
+      // NOT treated as live (a genuinely stranded issue still escalates).
+      db
+        .select({ id: issues.id })
+        .from(issues)
+        .innerJoin(
+          heartbeatRuns,
+          or(
+            eq(issues.checkoutRunId, heartbeatRuns.id),
+            eq(issues.executionRunId, heartbeatRuns.id),
+          ),
+        )
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            eq(issues.id, issueId),
+            inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+            agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
     ]);
 
-    return Boolean(run || deferredWake);
+    return Boolean(run || deferredWake || lockedRun);
   }
 
   async function hasPendingWakeInteraction(companyId: string, issueId: string) {
@@ -4222,7 +4253,18 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
           issueId: issues.id,
         })
         .from(issues)
-        .innerJoin(heartbeatRuns, eq(issues.executionRunId, heartbeatRuns.id))
+        // MELA-2068: include checkout-locked runs, not just executionRunId, so the
+        // issue-graph liveness pass recognizes the same checkout-lock live path that
+        // hasActiveExecutionPath() does (a run holding checkoutRunId whose
+        // contextSnapshot.issueId does not reference this issue). Non-terminal run
+        // status is still enforced below, so a stale lock does not count.
+        .innerJoin(
+          heartbeatRuns,
+          or(
+            eq(issues.executionRunId, heartbeatRuns.id),
+            eq(issues.checkoutRunId, heartbeatRuns.id),
+          ),
+        )
         .where(
           and(
             visibleIssueCondition(),
