@@ -11,6 +11,8 @@ import {
   buildRuntimeMountedSkillSnapshot,
   buildInvocationEnvForLogs,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
+  defaultPathForPlatform,
+  ensurePathInEnv,
   materializePaperclipSkillCopy,
   refreshPaperclipWorkspaceEnvForExecution,
   renderPaperclipWakePrompt,
@@ -2184,5 +2186,84 @@ describe("appendWithByteCap", () => {
     expect(output).not.toContain("\uFFFD");
     expect(Buffer.from(output, "utf8").toString("utf8")).toBe(output);
     expect(Buffer.byteLength(output, "utf8")).toBeLessThanOrEqual(7);
+  });
+});
+
+describe("ensurePathInEnv", () => {
+  const localBinFor = (home: string) => path.join(home, ".local", "bin");
+
+  // Temporarily force process.platform for the Windows-guard test, restoring it
+  // afterward. The function reads process.platform at call time, so overriding
+  // the descriptor is enough to exercise the win32 branch on a POSIX CI host.
+  function withPlatform<T>(platform: NodeJS.Platform, fn: () => T): T {
+    const original = Object.getOwnPropertyDescriptor(process, "platform");
+    Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    try {
+      return fn();
+    } finally {
+      if (original) Object.defineProperty(process, "platform", original);
+    }
+  }
+
+  it("appends $HOME/.local/bin while preserving existing PATH entries and order (AC1)", () => {
+    const home = "/Users/x";
+    const result = ensurePathInEnv({ PATH: "/usr/bin:/bin", HOME: home });
+
+    expect(result.PATH).toBe(`/usr/bin:/bin${path.delimiter}${localBinFor(home)}`);
+    // Existing entries keep their leading position so explicit config wins lookup.
+    expect(result.PATH?.split(path.delimiter).slice(0, 2)).toEqual(["/usr/bin", "/bin"]);
+  });
+
+  it("falls back to the platform default PATH and still appends $HOME/.local/bin when PATH is empty (AC2)", () => {
+    const home = "/Users/x";
+    const result = ensurePathInEnv({ PATH: "", HOME: home });
+
+    expect(result.PATH).toBe(`${defaultPathForPlatform()}${path.delimiter}${localBinFor(home)}`);
+  });
+
+  it("falls back to the platform default PATH when no PATH key is present (AC2)", () => {
+    const home = "/Users/x";
+    const result = ensurePathInEnv({ HOME: home });
+
+    expect(result.PATH).toBe(`${defaultPathForPlatform()}${path.delimiter}${localBinFor(home)}`);
+  });
+
+  it("does not append $HOME/.local/bin when HOME is unset", () => {
+    const result = ensurePathInEnv({ PATH: "/usr/bin:/bin" });
+
+    // No HOME -> nothing to append, PATH untouched.
+    expect(result.PATH).toBe("/usr/bin:/bin");
+  });
+
+  it("does not duplicate $HOME/.local/bin when it is already on PATH (AC3)", () => {
+    const home = "/Users/x";
+    const result = ensurePathInEnv({ PATH: `/usr/bin:${localBinFor(home)}`, HOME: home });
+
+    expect(result.PATH).toBe(`/usr/bin:${localBinFor(home)}`);
+    expect(result.PATH?.split(path.delimiter).filter((d) => d === localBinFor(home))).toHaveLength(1);
+  });
+
+  it("leaves Windows behavior unchanged - no $HOME/.local/bin append (AC4)", () => {
+    withPlatform("win32", () => {
+      const populated = ensurePathInEnv({ PATH: "C:\\Windows;C:\\Windows\\System32", HOME: "C:\\Users\\x" });
+      expect(populated.PATH).toBe("C:\\Windows;C:\\Windows\\System32");
+      expect(populated.PATH).not.toContain(".local");
+
+      // Empty PATH still falls back to the platform default, but no append.
+      const empty = ensurePathInEnv({ PATH: "", HOME: "C:\\Users\\x" });
+      expect(empty.PATH).toBe(defaultPathForPlatform());
+      expect(empty.PATH).not.toContain(".local");
+    });
+  });
+});
+
+describe("defaultPathForPlatform", () => {
+  it("returns a non-empty PATH string for the current platform", () => {
+    const value = defaultPathForPlatform();
+    expect(typeof value).toBe("string");
+    expect(value.length).toBeGreaterThan(0);
+    if (process.platform !== "win32") {
+      expect(value.split(":")).toContain("/usr/bin");
+    }
   });
 });

@@ -2232,9 +2232,32 @@ async function resolveSpawnTarget(
 }
 
 export function ensurePathInEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (typeof env.PATH === "string" && env.PATH.length > 0) return env;
-  if (typeof env.Path === "string" && env.Path.length > 0) return env;
-  return { ...env, PATH: defaultPathForPlatform() };
+  const hasPath =
+    (typeof env.PATH === "string" && env.PATH.length > 0) ||
+    (typeof env.Path === "string" && env.Path.length > 0);
+
+  // When the env carries no PATH at all, fall back to the platform default so
+  // command resolution has somewhere to look. Otherwise keep the caller's PATH
+  // untouched — explicit configuration must always win lookup order.
+  let result: NodeJS.ProcessEnv = hasPath ? env : { ...env, PATH: defaultPathForPlatform() };
+
+  // On POSIX platforms, per-user CLIs commonly install into `$HOME/.local/bin`
+  // (e.g. the `claude` CLI). A server started outside a login shell won't have
+  // that directory on PATH, so command resolution fails even though the binary
+  // exists (root cause of MELA-2244). Append it — only when missing, and only
+  // at the end — so existing/explicit entries keep priority. Windows has no
+  // equivalent per-user bin convention, so its behavior is left unchanged.
+  if (process.platform !== "win32" && typeof env.HOME === "string" && env.HOME.length > 0) {
+    const localBin = path.join(env.HOME, ".local", "bin");
+    const pathValue = result.PATH ?? result.Path ?? "";
+    const dirs = pathValue.split(path.delimiter).filter(Boolean);
+    if (!dirs.includes(localBin)) {
+      const nextPath = pathValue.length > 0 ? `${pathValue}${path.delimiter}${localBin}` : localBin;
+      result = { ...result, PATH: nextPath };
+    }
+  }
+
+  return result;
 }
 
 export async function ensureAbsoluteDirectory(
