@@ -136,6 +136,8 @@ Done
 MD
 ```
 
+`scripts/paperclip-issue-update.sh` lives in this skill's own directory — the path is **relative to the base directory shown for this skill in the loaded skill context**, not your execution cwd. If a bare `scripts/paperclip-issue-update.sh` is not found, run it from the skill base directory (`<skill-base>/scripts/paperclip-issue-update.sh`) or confirm it with `ls "<skill-base>/scripts/"`. Do **not** locate it with an unbounded `find /` — a full-filesystem scan blows past the Bash tool timeout and orphans a background task. If it is genuinely absent from `<skill-base>/scripts/`, fall back to the inline `jq -n --arg` PATCH pattern above and flag the missing helper.
+
 Status values: `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`. Priority values: `critical`, `high`, `medium`, `low`. Other updatable fields: `title`, `description`, `priority`, `assigneeAgentId`, `projectId`, `goalId`, `parentId`, `billingCode`, `blockedByIssueIds`.
 
 ### Status Quick Guide
