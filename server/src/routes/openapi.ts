@@ -5823,6 +5823,14 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   method: "post",
+  path: "/api/companies/{companyId}/recovery-actions/reconcile",
+  tags: ["issues"],
+  summary: "Dry-run or apply safe company recovery-action backlog reconciliation",
+  body: z.object({ dryRun: z.boolean().default(true) }).strict(),
+});
+
+registerCurrentRoute({
+  method: "post",
   path: "/api/issues/{id}/scheduled-retry/retry-now",
   tags: ["issues"],
   summary: "Retry a scheduled issue run now",

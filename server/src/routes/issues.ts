@@ -206,6 +206,9 @@ const inboxArchiveBodySchema = z.object({
 const externalObjectSummariesSchema = z.object({
   issueIds: z.array(z.string().uuid()).max(1000),
 }).strict();
+const reconcileRecoveryActionBacklogSchema = z.object({
+  dryRun: z.boolean().default(true),
+}).strict();
 
 const promoteLowTrustOutputSchema = z.object({
   sourceArtifactKind: z.enum(["comment", "document", "work_product", "issue"]),
@@ -5518,6 +5521,45 @@ export function issueRoutes(
       actions: active ? [active] : [],
     });
   });
+
+  router.post(
+    "/companies/:companyId/recovery-actions/reconcile",
+    validate(reconcileRecoveryActionBacklogSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      assertBoard(req);
+      const report = await recoveryActionsSvc.reconcileCompanyBacklog({
+        companyId,
+        dryRun: req.body.dryRun,
+      });
+      const actor = getActorInfo(req);
+      for (const item of report.items) {
+        if (!item.applied) continue;
+        await logActivity(db, {
+          companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          agentApiKeyId: actor.agentApiKeyId,
+          action: "issue.recovery_action_reconciled",
+          entityType: "issue",
+          entityId: item.sourceIssueId,
+          details: {
+            identifier: item.sourceIdentifier,
+            recoveryActionId: item.actionId,
+            category: item.category,
+            reason: item.reason,
+            routineRunId: item.routineRunId,
+            routineRunStatus: item.routineRunStatus,
+            source: "company_recovery_action_backlog_reconciliation",
+          },
+        });
+      }
+      res.json(report);
+    },
+  );
 
   router.post("/issues/:id/recovery-actions/resolve", validate(resolveIssueRecoveryActionSchema), async (req, res) => {
     const id = req.params.id as string;

@@ -16,6 +16,8 @@ import {
   issueRecoveryActions,
   issueRelations,
   issues,
+  routineRuns,
+  routines,
 } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
@@ -140,6 +142,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
     await db.delete(environments);
+    await db.delete(routineRuns);
+    await db.delete(routines);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -235,6 +239,53 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     return app;
   }
 
+  async function seedBlockedRoutineRecovery() {
+    const seeded = await seedCompany();
+    const routineId = randomUUID();
+    const routineRunId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId: seeded.companyId,
+      title: "Daily recovery check",
+      assigneeAgentId: seeded.coderId,
+    });
+    await db
+      .update(issues)
+      .set({
+        status: "blocked",
+        originKind: "routine_execution",
+        originId: routineId,
+        originRunId: routineRunId,
+      })
+      .where(eq(issues.id, seeded.sourceIssueId));
+    await db.insert(routineRuns).values({
+      id: routineRunId,
+      companyId: seeded.companyId,
+      routineId,
+      source: "schedule",
+      status: "issue_created",
+      linkedIssueId: seeded.sourceIssueId,
+    });
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId: seeded.companyId,
+      sourceIssueId: seeded.sourceIssueId,
+      kind: "stranded_assigned_issue",
+      ownerType: "agent",
+      ownerAgentId: seeded.managerId,
+      previousOwnerAgentId: seeded.coderId,
+      returnOwnerAgentId: seeded.coderId,
+      cause: "stranded_assigned_issue",
+      fingerprint: `routine-recovery:${seeded.sourceIssueId}`,
+      evidence: {
+        latestRunErrorCode: "adapter_failed",
+        latestRunStatus: "failed",
+      },
+      nextAction: "Restore a live execution path.",
+      wakePolicy: { type: "wake_owner" },
+    });
+    return { ...seeded, routineId, routineRunId, action };
+  }
+
   it("upserts one active source-scoped action per issue and keeps company scoping explicit", async () => {
     const { companyId, managerId, sourceIssueId } = await seedCompany();
     const svc = issueRecoveryActionService(db);
@@ -269,6 +320,149 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(second.evidence).toMatchObject({ latestRunId: "run-2" });
     expect(await svc.getActiveForIssue(companyId, sourceIssueId)).toMatchObject({ id: first.id });
     expect(await svc.getActiveForIssue(randomUUID(), sourceIssueId)).toBeNull();
+  });
+
+  it("dry-runs and idempotently applies safe terminal routine recovery reconciliation", async () => {
+    const { companyId, sourceIssueId, routineRunId, action } = await seedBlockedRoutineRecovery();
+    const app = createApp();
+
+    const preview = await request(app)
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: true })
+      .expect(200);
+
+    expect(preview.body.summary).toMatchObject({
+      total: 1,
+      safeFalsePositiveTerminalReconciliation: 1,
+      reconciled: 0,
+      preserved: 1,
+    });
+    expect(preview.body.items[0]).toMatchObject({
+      actionId: action.id,
+      category: "safe_false_positive_terminal_reconciliation",
+      disposition: "reconcile",
+      applied: false,
+      routineRunStatus: "issue_created",
+    });
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toMatchObject({ id: action.id });
+
+    const applied = await request(app)
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: false })
+      .expect(200);
+
+    expect(applied.body.summary).toMatchObject({ total: 1, reconciled: 1, preserved: 0 });
+    expect(applied.body.items[0]).toMatchObject({
+      actionId: action.id,
+      category: "safe_false_positive_terminal_reconciliation",
+      applied: true,
+    });
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toBeNull();
+    const [actionRow] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
+    expect(actionRow).toMatchObject({ status: "resolved", outcome: "false_positive" });
+    const [routineRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, routineRunId));
+    expect(routineRun).toMatchObject({ status: "failed" });
+    expect(routineRun?.completedAt).toBeTruthy();
+    const activity = await db
+      .select()
+      .from(activityLog)
+      .where(and(eq(activityLog.entityId, sourceIssueId), eq(activityLog.action, "issue.recovery_action_reconciled")));
+    expect(activity).toHaveLength(1);
+
+    const repeated = await request(app)
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: false })
+      .expect(200);
+    expect(repeated.body.summary).toMatchObject({ total: 0, reconciled: 0, preserved: 0 });
+  });
+
+  it("preserves a routine recovery action while a live retry run exists", async () => {
+    const { companyId, coderId, sourceIssueId, routineRunId, action } = await seedBlockedRoutineRecovery();
+    await seedHeartbeatRun({
+      companyId,
+      agentId: coderId,
+      runId: randomUUID(),
+      issueId: sourceIssueId,
+      status: "scheduled_retry",
+    });
+
+    const result = await request(createApp())
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: false })
+      .expect(200);
+
+    expect(result.body.summary).toMatchObject({
+      total: 1,
+      liveWorkRequiringRetry: 1,
+      reconciled: 0,
+      preserved: 1,
+    });
+    expect(result.body.items[0]).toMatchObject({
+      actionId: action.id,
+      category: "live_work_requiring_retry",
+      disposition: "preserve",
+      applied: false,
+    });
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toMatchObject({ id: action.id });
+    const [routineRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, routineRunId));
+    expect(routineRun).toMatchObject({ status: "issue_created" });
+  });
+
+  it("preserves operator-owned authentication blockers", async () => {
+    const { companyId, sourceIssueId, routineRunId, action } = await seedBlockedRoutineRecovery();
+    await db
+      .update(issueRecoveryActions)
+      .set({ evidence: { latestRunErrorCode: "claude_auth_required", latestRunStatus: "failed" } })
+      .where(eq(issueRecoveryActions.id, action.id));
+
+    const result = await request(createApp())
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: false })
+      .expect(200);
+
+    expect(result.body.summary).toMatchObject({
+      total: 1,
+      authConfigCreditBlocker: 1,
+      reconciled: 0,
+      preserved: 1,
+    });
+    expect(result.body.items[0]).toMatchObject({
+      actionId: action.id,
+      latestRunErrorCode: "claude_auth_required",
+      category: "auth_config_credit_blocker",
+      disposition: "preserve",
+      applied: false,
+    });
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toMatchObject({ id: action.id });
+    const [routineRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, routineRunId));
+    expect(routineRun).toMatchObject({ status: "issue_created" });
+  });
+
+  it("rejects agent and cross-company recovery backlog reconciliation", async () => {
+    const { companyId, managerId } = await seedBlockedRoutineRecovery();
+    const sameCompanyAgent = createApp({
+      type: "agent",
+      agentId: managerId,
+      companyId,
+      runId: randomUUID(),
+      source: "agent_jwt",
+    });
+    await request(sameCompanyAgent)
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: true })
+      .expect(403);
+
+    const crossCompanyAgent = createApp({
+      type: "agent",
+      agentId: randomUUID(),
+      companyId: randomUUID(),
+      runId: randomUUID(),
+      source: "agent_jwt",
+    });
+    await request(crossCompanyAgent)
+      .post(`/api/companies/${companyId}/recovery-actions/reconcile`)
+      .send({ dryRun: true })
+      .expect(403);
   });
 
   it("escalates stranded assigned work into a source action instead of a recovery issue", async () => {
@@ -328,6 +522,104 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       sourceIssueId: sourceIssue.id,
       recoveryCause: "stranded_assigned_issue",
     });
+  });
+
+  it("terminalizes routine runs and resolves their recovery action during stranded escalation", async () => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const routineId = randomUUID();
+    const routineRunId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId,
+      title: "Daily status check",
+      assigneeAgentId: coderId,
+    });
+    await db
+      .update(issues)
+      .set({ originKind: "routine_execution", originId: routineId, originRunId: routineRunId })
+      .where(eq(issues.id, sourceIssueId));
+    await db.insert(routineRuns).values({
+      id: routineRunId,
+      companyId,
+      routineId,
+      source: "schedule",
+      status: "issue_created",
+      linkedIssueId: sourceIssueId,
+    });
+    const [sourceIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+
+    await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).escalateStrandedAssignedIssue({
+      issue: sourceIssue!,
+      previousStatus: "in_progress",
+      latestRun: {
+        id: randomUUID(),
+        agentId: coderId,
+        status: "failed",
+        error: "adapter failed",
+        errorCode: "adapter_failed",
+        contextSnapshot: { retryReason: "issue_continuation_needed" },
+        livenessState: "needs_followup",
+      },
+      recoveryOwnerAgentId: managerId,
+    });
+
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toBeNull();
+    const [routineRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, routineRunId));
+    expect(routineRun).toMatchObject({ status: "failed" });
+    expect(routineRun?.completedAt).toBeTruthy();
+    const [resolvedAction] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, sourceIssueId));
+    expect(resolvedAction).toMatchObject({ status: "resolved", outcome: "false_positive" });
+  });
+
+  it("terminalizes routine runs without resolving operator-owned authentication blockers", async () => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const routineId = randomUUID();
+    const routineRunId = randomUUID();
+    await db.insert(routines).values({
+      id: routineId,
+      companyId,
+      title: "Daily status check",
+      assigneeAgentId: coderId,
+    });
+    await db
+      .update(issues)
+      .set({ originKind: "routine_execution", originId: routineId, originRunId: routineRunId })
+      .where(eq(issues.id, sourceIssueId));
+    await db.insert(routineRuns).values({
+      id: routineRunId,
+      companyId,
+      routineId,
+      source: "schedule",
+      status: "issue_created",
+      linkedIssueId: sourceIssueId,
+    });
+    const [sourceIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+
+    await recoveryService(db, { enqueueWakeup: vi.fn(async () => null) }).escalateStrandedAssignedIssue({
+      issue: sourceIssue!,
+      previousStatus: "in_progress",
+      latestRun: {
+        id: randomUUID(),
+        agentId: coderId,
+        status: "failed",
+        error: "Claude authentication is required",
+        errorCode: "claude_auth_required",
+        contextSnapshot: { retryReason: "issue_continuation_needed" },
+        livenessState: "needs_followup",
+      },
+      recoveryOwnerAgentId: managerId,
+    });
+
+    expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, sourceIssueId)).toMatchObject({
+      status: "active",
+      evidence: expect.objectContaining({ latestRunErrorCode: "claude_auth_required" }),
+    });
+    const [routineRun] = await db.select().from(routineRuns).where(eq(routineRuns.id, routineRunId));
+    expect(routineRun).toMatchObject({ status: "failed" });
+    expect(routineRun?.completedAt).toBeTruthy();
   });
 
   it("skips escalation when a live execution path attaches after the stranded precheck (MELA-2038)", async () => {

@@ -24,6 +24,7 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
+  routineRuns,
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -3292,6 +3293,60 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       assigneeAgentId: recoveryAction.ownerAgentId ?? input.issue.assigneeAgentId,
     });
     if (!updated) return null;
+    if (updated.originKind === "routine_execution" && updated.originRunId) {
+      const classification = await recoveryActionsSvc.classifyForReconciliation(
+        updated.companyId,
+        recoveryAction.id,
+      );
+      if (classification?.category !== "live_work_requiring_retry") {
+        await db
+          .update(routineRuns)
+          .set({
+            status: "failed",
+            failureReason: "Execution issue moved to blocked",
+            completedAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(and(
+            eq(routineRuns.id, updated.originRunId),
+            eq(routineRuns.companyId, updated.companyId),
+            eq(routineRuns.linkedIssueId, updated.id),
+            eq(routineRuns.status, "issue_created"),
+          ));
+      }
+      if (classification?.disposition === "reconcile") {
+        const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+          companyId: updated.companyId,
+          sourceIssueId: updated.id,
+          actionId: recoveryAction.id,
+          status: "resolved",
+          outcome: "false_positive",
+          resolutionNote: classification.reason,
+        });
+        if (resolved) {
+          await logActivity(db, {
+            companyId: updated.companyId,
+            actorType: "system",
+            actorId: "recovery",
+            agentId: null,
+            runId: null,
+            action: "issue.recovery_action_reconciled",
+            entityType: "issue",
+            entityId: updated.id,
+            details: {
+              identifier: updated.identifier,
+              recoveryActionId: resolved.id,
+              category: classification.category,
+              reason: classification.reason,
+              source: "routine_execution_terminal_reconciliation",
+              routineRunId: updated.originRunId,
+              latestRunId: input.latestRun?.id ?? null,
+            },
+          });
+        }
+        return updated;
+      }
+    }
     if (isProviderQuotaWait) return updated;
 
     const prefix = await getCompanyIssuePrefix(input.issue.companyId);
