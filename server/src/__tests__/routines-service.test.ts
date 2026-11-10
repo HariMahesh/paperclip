@@ -523,9 +523,10 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await expect(svc.evaluateActivityGate(projectRoutine, now)).resolves.toMatchObject({ fire: true });
   });
 
-  it("creates a fresh execution issue when the previous routine issue is open but idle", async () => {
-    const { companyId, issueSvc, routine, svc } = await seedFixture();
+  it("creates a fresh execution issue when the previous issue only has a stale unbound heartbeat", async () => {
+    const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
     const previousRunId = randomUUID();
+    const staleHeartbeatRunId = randomUUID();
     const previousIssue = await issueSvc.create(companyId, {
       projectId: routine.projectId,
       title: routine.title,
@@ -549,6 +550,15 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       linkedIssueId: previousIssue.id,
       completedAt: new Date("2026-03-20T12:00:00.000Z"),
     });
+    await db.insert(heartbeatRuns).values({
+      id: staleHeartbeatRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "queued",
+      contextSnapshot: { issueId: previousIssue.id },
+      createdAt: new Date("2026-03-20T12:00:01.000Z"),
+    });
 
     const detailBefore = await svc.getDetail(routine.id);
     expect(detailBefore?.activeIssue).toBeNull();
@@ -568,6 +578,65 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(routineIssues).toHaveLength(2);
     expect(routineIssues.map((issue) => issue.id)).toContain(previousIssue.id);
     expect(routineIssues.map((issue) => issue.id)).toContain(run.linkedIssueId);
+  });
+
+  it("reconciles a blocked execution run and lets the next trigger create fresh work", async () => {
+    const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
+    const previousRunId = randomUUID();
+    const liveHeartbeatRunId = randomUUID();
+    const previousIssue = await issueSvc.create(companyId, {
+      projectId: routine.projectId,
+      title: routine.title,
+      description: routine.description,
+      status: "in_progress",
+      priority: routine.priority,
+      assigneeAgentId: routine.assigneeAgentId,
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: previousRunId,
+    });
+
+    await db.insert(routineRuns).values({
+      id: previousRunId,
+      companyId,
+      routineId: routine.id,
+      triggerId: null,
+      source: "schedule",
+      status: "issue_created",
+      triggeredAt: new Date("2026-03-20T12:00:00.000Z"),
+      linkedIssueId: previousIssue.id,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: liveHeartbeatRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: previousIssue.id },
+      startedAt: new Date("2026-03-20T12:01:00.000Z"),
+    });
+    await db
+      .update(issues)
+      .set({ executionRunId: liveHeartbeatRunId, executionLockedAt: new Date("2026-03-20T12:01:00.000Z") })
+      .where(eq(issues.id, previousIssue.id));
+
+    await issueSvc.update(previousIssue.id, { status: "blocked" });
+    const reconciled = await svc.syncRunStatusForIssue(previousIssue.id);
+
+    expect(reconciled).toMatchObject({
+      id: previousRunId,
+      status: "failed",
+      failureReason: "Execution issue moved to blocked",
+    });
+    await expect(svc.getDetail(routine.id)).resolves.toMatchObject({ activeIssue: null });
+
+    const nextRun = await svc.runRoutine(routine.id, { source: "schedule" });
+
+    expect(nextRun.status).toBe("issue_created");
+    expect(nextRun.linkedIssueId).not.toBe(previousIssue.id);
+    await expect(
+      db.select({ id: issues.id }).from(issues).where(eq(issues.originId, routine.id)),
+    ).resolves.toHaveLength(2);
   });
 
   it("creates draft routines without a project or default assignee", async () => {
