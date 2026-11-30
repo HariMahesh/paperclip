@@ -46,7 +46,7 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
-describeEmbeddedPostgres("routine service live-execution coalescing", () => {
+describeEmbeddedPostgres("routine service open-execution coalescing", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
@@ -523,7 +523,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await expect(svc.evaluateActivityGate(projectRoutine, now)).resolves.toMatchObject({ fire: true });
   });
 
-  it("creates a fresh execution issue when the previous issue only has a stale unbound heartbeat", async () => {
+  it("coalesces when a prior execution issue stays open after its heartbeat binding is cleared", async () => {
     const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
     const previousRunId = randomUUID();
     const staleHeartbeatRunId = randomUUID();
@@ -555,17 +555,19 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       companyId,
       agentId,
       invocationSource: "assignment",
-      status: "queued",
+      status: "completed",
       contextSnapshot: { issueId: previousIssue.id },
       createdAt: new Date("2026-03-20T12:00:01.000Z"),
+      completedAt: new Date("2026-03-20T12:01:00.000Z"),
     });
 
     const detailBefore = await svc.getDetail(routine.id);
-    expect(detailBefore?.activeIssue).toBeNull();
+    expect(detailBefore?.activeIssue?.id).toBe(previousIssue.id);
 
     const run = await svc.runRoutine(routine.id, { source: "manual" });
-    expect(run.status).toBe("issue_created");
-    expect(run.linkedIssueId).not.toBe(previousIssue.id);
+    expect(run.status).toBe("coalesced");
+    expect(run.linkedIssueId).toBe(previousIssue.id);
+    expect(run.coalescedIntoRunId).toBe(previousRunId);
 
     const routineIssues = await db
       .select({
@@ -575,12 +577,10 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       .from(issues)
       .where(eq(issues.originId, routine.id));
 
-    expect(routineIssues).toHaveLength(2);
-    expect(routineIssues.map((issue) => issue.id)).toContain(previousIssue.id);
-    expect(routineIssues.map((issue) => issue.id)).toContain(run.linkedIssueId);
+    expect(routineIssues).toEqual([{ id: previousIssue.id, originRunId: previousRunId }]);
   });
 
-  it("reconciles a blocked execution run and lets the next trigger create fresh work", async () => {
+  it("coalesces into a blocked execution issue instead of growing duplicate backlog", async () => {
     const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
     const previousRunId = randomUUID();
     const liveHeartbeatRunId = randomUUID();
@@ -628,12 +628,73 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       status: "failed",
       failureReason: "Execution issue moved to blocked",
     });
-    await expect(svc.getDetail(routine.id)).resolves.toMatchObject({ activeIssue: null });
+    await expect(svc.getDetail(routine.id)).resolves.toMatchObject({
+      activeIssue: { id: previousIssue.id, status: "blocked" },
+    });
+
+    const nextRun = await svc.runRoutine(routine.id, { source: "schedule" });
+
+    expect(nextRun.status).toBe("coalesced");
+    expect(nextRun.linkedIssueId).toBe(previousIssue.id);
+    expect(nextRun.coalescedIntoRunId).toBe(previousRunId);
+    await expect(
+      db.select({ id: issues.id }).from(issues).where(eq(issues.originId, routine.id)),
+    ).resolves.toEqual([{ id: previousIssue.id }]);
+  });
+
+  it("creates a new execution after the prior issue reaches a terminal status", async () => {
+    const { companyId, issueSvc, routine, svc } = await seedFixture();
+    const previousRunId = randomUUID();
+    const previousIssue = await issueSvc.create(companyId, {
+      projectId: routine.projectId,
+      title: routine.title,
+      description: routine.description,
+      status: "done",
+      priority: routine.priority,
+      assigneeAgentId: routine.assigneeAgentId,
+      originKind: "routine_execution",
+      originId: routine.id,
+      originRunId: previousRunId,
+    });
+    await db.insert(routineRuns).values({
+      id: previousRunId,
+      companyId,
+      routineId: routine.id,
+      triggerId: null,
+      source: "schedule",
+      status: "completed",
+      triggeredAt: new Date("2026-03-20T12:00:00.000Z"),
+      linkedIssueId: previousIssue.id,
+      completedAt: new Date("2026-03-20T12:01:00.000Z"),
+    });
 
     const nextRun = await svc.runRoutine(routine.id, { source: "schedule" });
 
     expect(nextRun.status).toBe("issue_created");
     expect(nextRun.linkedIssueId).not.toBe(previousIssue.id);
+    await expect(
+      db.select({ id: issues.id }).from(issues).where(eq(issues.originId, routine.id)),
+    ).resolves.toHaveLength(2);
+  });
+
+  it("keeps always_enqueue behavior even when an equivalent open execution exists", async () => {
+    const { routine, svc } = await seedFixture();
+    await db
+      .update(routines)
+      .set({ concurrencyPolicy: "always_enqueue" })
+      .where(eq(routines.id, routine.id));
+
+    const firstRun = await svc.runRoutine(routine.id, { source: "manual" });
+    await db
+      .update(issues)
+      .set({ executionRunId: null, executionLockedAt: null })
+      .where(eq(issues.id, firstRun.linkedIssueId!));
+
+    const secondRun = await svc.runRoutine(routine.id, { source: "manual" });
+
+    expect(firstRun.status).toBe("issue_created");
+    expect(secondRun.status).toBe("issue_created");
+    expect(secondRun.linkedIssueId).not.toBe(firstRun.linkedIssueId);
     await expect(
       db.select({ id: issues.id }).from(issues).where(eq(issues.originId, routine.id)),
     ).resolves.toHaveLength(2);
@@ -1149,7 +1210,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(wakeupResolved).toBe(true);
   });
 
-  it("coalesces only when the existing routine issue has a live execution run", async () => {
+  it("coalesces when the existing routine issue has a live execution run", async () => {
     const { agentId, companyId, issueSvc, routine, svc } = await seedFixture();
     const previousRunId = randomUUID();
     const liveHeartbeatRunId = randomUUID();
