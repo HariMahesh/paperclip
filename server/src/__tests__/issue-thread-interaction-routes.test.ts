@@ -370,7 +370,8 @@ describe.sequential("issue thread interaction routes", () => {
     }));
   });
 
-  it("lists and creates board-authored interactions", async () => {
+  // Focused runs cold-load the large issue route graph inside createApp; keep that import cost locally bounded.
+  it("lists board-authored interactions and catches up stale confirmations idempotently", async () => {
     mockInteractionService.expireStaleRequestConfirmationsForIssue.mockResolvedValueOnce([
       {
         id: "interaction-stale",
@@ -448,6 +449,21 @@ describe.sequential("issue thread interaction routes", () => {
         }),
       }),
     );
+
+    const secondListRes = await request(app).get(
+      "/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions",
+    );
+    expect(secondListRes.status).toBe(200);
+    expect(secondListRes.body).toEqual([
+      { id: "interaction-1", kind: "suggest_tasks", status: "pending" },
+    ]);
+    expect(mockInteractionService.expireStaleRequestConfirmationsForIssue).toHaveBeenCalledTimes(2);
+    expect(mockInteractionService.expireRequestConfirmationsSupersededByHistoricalComments).toHaveBeenCalledTimes(2);
+    expect(mockLogActivity).toHaveBeenCalledTimes(2);
+  }, 10_000);
+
+  it("creates board-authored interactions", async () => {
+    const app = await createApp();
 
     const createRes = await request(app)
       .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions")
