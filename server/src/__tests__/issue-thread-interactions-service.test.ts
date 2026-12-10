@@ -25,6 +25,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { documentService } from "../services/documents.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 
@@ -33,6 +34,7 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 describeEmbeddedPostgres("issueThreadInteractionService", () => {
   let db!: ReturnType<typeof createDb>;
+  let documentsSvc!: ReturnType<typeof documentService>;
   let issuesSvc!: ReturnType<typeof issueService>;
   let interactionsSvc!: ReturnType<typeof issueThreadInteractionService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -40,6 +42,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-issue-thread-interactions-");
     db = createDb(tempDb.connectionString);
+    documentsSvc = documentService(db);
     issuesSvc = issueService(db);
     interactionsSvc = issueThreadInteractionService(db);
   }, 20_000);
@@ -96,6 +99,89 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     });
 
     return { companyId, goalId, issueId };
+  }
+
+  async function seedCrossIssueDocumentTarget() {
+    const companyId = randomUUID();
+    const goalId = randomUUID();
+    const sourceIssueId = randomUUID();
+    const targetIssueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+    await db.insert(goals).values({
+      id: goalId,
+      companyId,
+      title: "Cross-issue document target",
+      level: "task",
+      status: "active",
+    });
+    await db.insert(issues).values([
+      {
+        id: sourceIssueId,
+        companyId,
+        goalId,
+        title: "Issue A with pending confirmation",
+        status: "in_progress",
+        priority: "medium",
+      },
+      {
+        id: targetIssueId,
+        companyId,
+        goalId,
+        title: "Issue B with target document",
+        status: "in_progress",
+        priority: "medium",
+      },
+    ]);
+
+    const createdDocument = await documentsSvc.upsertIssueDocument({
+      issueId: targetIssueId,
+      key: "plan",
+      title: "Plan",
+      format: "markdown",
+      body: "v1",
+      createdByUserId: "local-board",
+    });
+    const revisionId = createdDocument.document.latestRevisionId;
+    expect(revisionId).toBeTruthy();
+
+    const interaction = await interactionsSvc.create({
+      id: sourceIssueId,
+      companyId,
+    }, {
+      kind: "request_confirmation",
+      continuationPolicy: "wake_assignee",
+      payload: {
+        version: 1,
+        prompt: "Apply the other issue's plan document?",
+        target: {
+          type: "issue_document",
+          issueId: targetIssueId,
+          documentId: createdDocument.document.id,
+          key: "plan",
+          revisionId: revisionId!,
+          revisionNumber: 1,
+        },
+      },
+    }, {
+      userId: "local-board",
+    });
+
+    return {
+      companyId,
+      goalId,
+      sourceIssueId,
+      targetIssueId,
+      documentId: createdDocument.document.id,
+      revisionId: revisionId!,
+      interactionId: interaction.id,
+    };
   }
 
   it("accepts suggested tasks by creating a rooted issue tree under the current issue", async () => {
@@ -1791,6 +1877,153 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const rows = await db.select().from(issueThreadInteractions);
     expect(rows).toHaveLength(1);
     expect(rows[0]?.status).toBe("pending");
+  });
+
+  it("expires a source issue confirmation when its target document advances on another issue", async () => {
+    const fixture = await seedCrossIssueDocumentTarget();
+
+    const updatedDocument = await documentsSvc.upsertIssueDocument({
+      issueId: fixture.targetIssueId,
+      key: "plan",
+      title: "Plan",
+      format: "markdown",
+      body: "v2",
+      baseRevisionId: fixture.revisionId,
+      createdByUserId: "local-board",
+    });
+
+    const expired = await interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
+      { id: fixture.targetIssueId, companyId: fixture.companyId },
+      updatedDocument.document,
+      { userId: "local-board" },
+    );
+
+    expect(expired).toHaveLength(1);
+    expect(expired[0]).toMatchObject({
+      id: fixture.interactionId,
+      issueId: fixture.sourceIssueId,
+      status: "expired",
+      payload: {
+        target: {
+          type: "issue_document",
+          issueId: fixture.targetIssueId,
+          documentId: fixture.documentId,
+          key: "plan",
+          revisionId: updatedDocument.document.latestRevisionId,
+          revisionNumber: 2,
+        },
+      },
+      result: {
+        version: 1,
+        outcome: "stale_target",
+        staleTarget: {
+          type: "issue_document",
+          issueId: fixture.targetIssueId,
+          documentId: fixture.documentId,
+          key: "plan",
+          revisionId: fixture.revisionId,
+          revisionNumber: 1,
+        },
+      },
+      resolvedByUserId: "local-board",
+    });
+
+    const stored = await interactionsSvc.getById(fixture.interactionId);
+    expect(stored).toMatchObject({
+      status: "expired",
+      result: {
+        outcome: "stale_target",
+        staleTarget: {
+          issueId: fixture.targetIssueId,
+          revisionId: fixture.revisionId,
+        },
+      },
+    });
+  });
+
+  it("catches up an already-stale cross-issue confirmation without another document revision", async () => {
+    const fixture = await seedCrossIssueDocumentTarget();
+    const updatedDocument = await documentsSvc.upsertIssueDocument({
+      issueId: fixture.targetIssueId,
+      key: "plan",
+      title: "Plan",
+      format: "markdown",
+      body: "v2",
+      baseRevisionId: fixture.revisionId,
+      createdByUserId: "local-board",
+    });
+    const currentRevisionId = updatedDocument.document.latestRevisionId;
+    const revisionsBefore = await documentsSvc.listIssueDocumentRevisions(fixture.targetIssueId, "plan");
+    expect(revisionsBefore).toHaveLength(2);
+    expect(await interactionsSvc.getById(fixture.interactionId)).toMatchObject({ status: "pending" });
+
+    const expired = await interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
+      { id: fixture.targetIssueId, companyId: fixture.companyId },
+      updatedDocument.document,
+      { userId: "local-board" },
+    );
+
+    expect(expired).toHaveLength(1);
+    expect(expired[0]).toMatchObject({
+      id: fixture.interactionId,
+      status: "expired",
+      result: {
+        outcome: "stale_target",
+        staleTarget: {
+          issueId: fixture.targetIssueId,
+          documentId: fixture.documentId,
+          revisionId: fixture.revisionId,
+          revisionNumber: 1,
+        },
+      },
+    });
+    await expect(interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
+      { id: fixture.targetIssueId, companyId: fixture.companyId },
+      updatedDocument.document,
+      { userId: "local-board" },
+    )).resolves.toEqual([]);
+
+    const revisionsAfter = await documentsSvc.listIssueDocumentRevisions(fixture.targetIssueId, "plan");
+    expect(revisionsAfter).toHaveLength(2);
+    expect(revisionsAfter[0]?.id).toBe(currentRevisionId);
+  });
+
+  it("does not expire a cross-issue confirmation when an unrelated document changes", async () => {
+    const fixture = await seedCrossIssueDocumentTarget();
+    const notes = await documentsSvc.upsertIssueDocument({
+      issueId: fixture.targetIssueId,
+      key: "notes",
+      title: "Notes",
+      format: "markdown",
+      body: "notes v1",
+      createdByUserId: "local-board",
+    });
+    const updatedNotes = await documentsSvc.upsertIssueDocument({
+      issueId: fixture.targetIssueId,
+      key: "notes",
+      title: "Notes",
+      format: "markdown",
+      body: "notes v2",
+      baseRevisionId: notes.document.latestRevisionId,
+      createdByUserId: "local-board",
+    });
+
+    await expect(interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
+      { id: fixture.targetIssueId, companyId: fixture.companyId },
+      updatedNotes.document,
+      { userId: "local-board" },
+    )).resolves.toEqual([]);
+    expect(await interactionsSvc.getById(fixture.interactionId)).toMatchObject({
+      status: "pending",
+      payload: {
+        target: {
+          issueId: fixture.targetIssueId,
+          documentId: fixture.documentId,
+          key: "plan",
+          revisionId: fixture.revisionId,
+        },
+      },
+    });
   });
 
   it("expires request confirmations when the watched issue document revision changes", async () => {
