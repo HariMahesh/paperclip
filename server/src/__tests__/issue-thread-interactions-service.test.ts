@@ -1957,9 +1957,8 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(revisionsBefore).toHaveLength(2);
     expect(await interactionsSvc.getById(fixture.interactionId)).toMatchObject({ status: "pending" });
 
-    const expired = await interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
-      { id: fixture.targetIssueId, companyId: fixture.companyId },
-      updatedDocument.document,
+    const expired = await interactionsSvc.expireStaleRequestConfirmationsForIssue(
+      { id: fixture.sourceIssueId, companyId: fixture.companyId },
       { userId: "local-board" },
     );
 
@@ -1977,9 +1976,8 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
         },
       },
     });
-    await expect(interactionsSvc.expireStaleRequestConfirmationsForIssueDocument(
-      { id: fixture.targetIssueId, companyId: fixture.companyId },
-      updatedDocument.document,
+    await expect(interactionsSvc.expireStaleRequestConfirmationsForIssue(
+      { id: fixture.sourceIssueId, companyId: fixture.companyId },
       { userId: "local-board" },
     )).resolves.toEqual([]);
 

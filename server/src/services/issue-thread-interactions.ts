@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -800,6 +800,7 @@ async function assertRequestConfirmationTargetIsCurrent(db: Db | any, args: {
 async function expireStaleRequestConfirmationTarget(db: Db | any, args: {
   row: IssueThreadInteractionRow;
   actor: InteractionActor;
+  conflictOnConcurrentResolution?: boolean;
 }): Promise<IssueThreadInteraction | null> {
   if (!isTargetBoundInteractionKind(args.row.kind) || args.row.status !== "pending") return null;
   const interaction = hydrateInteraction(args.row) as TargetBoundInteraction;
@@ -848,7 +849,10 @@ async function expireStaleRequestConfirmationTarget(db: Db | any, args: {
     .returning();
 
   if (!updated) {
-    throw conflict("Interaction has already been resolved");
+    if (args.conflictOnConcurrentResolution !== false) {
+      throw conflict("Interaction has already been resolved");
+    }
+    return null;
   }
   await touchIssue(db, args.row.issueId);
   const expired = hydrateInteraction(updated);
@@ -1779,28 +1783,36 @@ export function issueThreadInteractionService(db: Db) {
       document: { id: string; key: string; latestRevisionId?: string | null; latestRevisionNumber?: number | null } | null,
       actor: InteractionActor,
     ) => {
+      const target = sql`${issueThreadInteractions.payload} -> 'target'`;
       const rows = await db
         .select()
         .from(issueThreadInteractions)
         .where(and(
           eq(issueThreadInteractions.companyId, issue.companyId),
-          eq(issueThreadInteractions.issueId, issue.id),
           inArray(issueThreadInteractions.kind, [...TARGET_BOUND_INTERACTION_KINDS]),
           eq(issueThreadInteractions.status, "pending"),
+          sql`${target} ->> 'type' = 'issue_document'`,
+          sql`coalesce(${target} ->> 'issueId', ${issueThreadInteractions.issueId}::text) = ${issue.id}`,
+          ...(document
+            ? [
+                sql`${target} ->> 'key' = ${document.key}`,
+                sql`(${target} ->> 'documentId' is null or ${target} ->> 'documentId' = ${document.id})`,
+              ]
+            : []),
         ));
 
       const staleRows = rows.filter((row) => {
         const interaction = hydrateInteraction(row) as TargetBoundInteraction;
-        const target = interaction.payload.target;
-        if (!target || target.type !== "issue_document") return false;
-        const targetIssueId = target.issueId ?? issue.id;
+        const interactionTarget = interaction.payload.target;
+        if (!interactionTarget || interactionTarget.type !== "issue_document") return false;
+        const targetIssueId = interactionTarget.issueId ?? row.issueId;
         if (targetIssueId !== issue.id) return false;
-        if (document && target.documentId && target.documentId !== document.id) return false;
-        if (document && target.key !== document.key) return false;
+        if (document && interactionTarget.documentId && interactionTarget.documentId !== document.id) return false;
+        if (document && interactionTarget.key !== document.key) return false;
         if (!document) return true;
         return (
-          target.revisionId !== document.latestRevisionId
-          || (target.revisionNumber != null && target.revisionNumber !== document.latestRevisionNumber)
+          interactionTarget.revisionId !== document.latestRevisionId
+          || (interactionTarget.revisionNumber != null && interactionTarget.revisionNumber !== document.latestRevisionNumber)
         );
       });
 
@@ -1810,7 +1822,7 @@ export function issueThreadInteractionService(db: Db) {
       const expired: IssueThreadInteraction[] = [];
       for (const row of staleRows) {
         const interaction = hydrateInteraction(row) as TargetBoundInteraction;
-        const target = interaction.payload.target ?? null;
+        const interactionTarget = interaction.payload.target ?? null;
         const currentTarget = buildIssueDocumentTargetFromDocument({
           issueId: issue.id,
           document,
@@ -1825,7 +1837,7 @@ export function issueThreadInteractionService(db: Db) {
                   target: currentTarget,
                 }
               : interaction.payload,
-            result: buildStaleTargetResult(row, target),
+            result: buildStaleTargetResult(row, interactionTarget),
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByUserId: actor.userId ?? null,
             resolvedAt: now,
@@ -1840,8 +1852,36 @@ export function issueThreadInteractionService(db: Db) {
       }
 
       if (expired.length > 0) {
-        await touchIssue(db, issue.id);
+        for (const sourceIssueId of new Set(expired.map((interaction) => interaction.issueId))) {
+          await touchIssue(db, sourceIssueId);
+        }
         await emitResolvedInteractionsTelemetry(db, expired);
+      }
+      return expired;
+    },
+
+    expireStaleRequestConfirmationsForIssue: async (
+      issue: { id: string; companyId: string },
+      actor: InteractionActor,
+    ) => {
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, issue.companyId),
+          eq(issueThreadInteractions.issueId, issue.id),
+          inArray(issueThreadInteractions.kind, [...TARGET_BOUND_INTERACTION_KINDS]),
+          eq(issueThreadInteractions.status, "pending"),
+        ));
+
+      const expired: IssueThreadInteraction[] = [];
+      for (const row of rows) {
+        const stale = await expireStaleRequestConfirmationTarget(db, {
+          row,
+          actor,
+          conflictOnConcurrentResolution: false,
+        });
+        if (stale) expired.push(stale);
       }
       return expired;
     },

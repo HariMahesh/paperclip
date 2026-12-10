@@ -3239,7 +3239,7 @@ export function issueRoutes(
 
   async function logExpiredRequestConfirmations(input: {
     issue: { id: string; companyId: string; identifier?: string | null };
-    interactions: Array<{ id: string; kind: string; status: string; result?: unknown }>;
+    interactions: Array<{ id: string; issueId: string; kind: string; status: string; result?: unknown }>;
     actor: ReturnType<typeof getActorInfo>;
     source: string;
   }) {
@@ -3253,12 +3253,13 @@ export function issueRoutes(
         agentApiKeyId: input.actor.agentApiKeyId,
         action: "issue.thread_interaction_expired",
         entityType: "issue",
-        entityId: input.issue.id,
+        entityId: interaction.issueId,
         details: {
-          identifier: input.issue.identifier ?? null,
+          identifier: interaction.issueId === input.issue.id ? input.issue.identifier ?? null : null,
           interactionId: interaction.id,
           interactionKind: interaction.kind,
           interactionStatus: interaction.status,
+          targetIssueId: interaction.issueId === input.issue.id ? null : input.issue.id,
           source: input.source,
           result: interaction.result ?? null,
         },
@@ -9049,6 +9050,17 @@ export function issueRoutes(
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
     const actor = getActorInfo(req);
     const interactionSvc = issueThreadInteractionService(db);
+    const staleInteractions = await interactionSvc.expireStaleRequestConfirmationsForIssue(issue, {
+      agentId: actor.agentId,
+      userId: actor.actorType === "user" ? actor.actorId : null,
+    });
+    await logExpiredRequestConfirmations({
+      issue,
+      interactions: staleInteractions,
+      actor,
+      source: "issue.interactions.catchup_stale_target",
+    });
+
     const expiredInteractions = await interactionSvc.expireRequestConfirmationsSupersededByHistoricalComments(issue);
     await logExpiredRequestConfirmations({
       issue,
